@@ -4,6 +4,9 @@
 - 当盖的实测口径落在壶身可接受口径范围内、且该对未被排除、双方均未成套时连边；
 - 最大匹配数即“余件能配出的最多套数”，匹配边即对应的一种最优配对；
 - 试合登记前用 :func:`can_match_together` 判定“这对加上余件仍能配出原先的最多套数”。
+
+进程内求解缓存见 :mod:`app.solver`：同一批次同一已入账状态的整批求解结果
+（邻接表、最大套数、最优配对）在配盖查询与试合登记之间复用，并统计求解次数。
 """
 from __future__ import annotations
 
@@ -75,6 +78,20 @@ def _kuhn(
     return False
 
 
+def solve_adjacency(adjacency: dict[int, list[int]]) -> tuple[int, list[tuple[int, int]]]:
+    """对一张（余件）邻接表跑一遍 Kuhn 最大匹配。
+
+    返回 (最大匹配边数, 按 (body_id, lid_id) 排序的配对列表)。
+    壶身按 piece_no 排序后依次增广（邻接表本身已按该顺序构造），结果稳定可复现。
+    """
+    lid_to_body: dict[int, int] = {}
+    for body_id in adjacency:
+        seen: set[int] = set()
+        _kuhn(body_id, adjacency, lid_to_body, seen)
+    pairs = sorted((body_id, lid_id) for lid_id, body_id in lid_to_body.items())
+    return len(lid_to_body), pairs
+
+
 def maximum_matching(
     adjacency: dict[int, list[int]],
 ) -> tuple[int, dict[int, int]]:
@@ -89,6 +106,23 @@ def maximum_matching(
     return len(lid_to_body), lid_to_body
 
 
+def lock_pair_adjacency(
+    adjacency: dict[int, list[int]], body_id: int, lid_id: int
+) -> dict[int, list[int]]:
+    """把一对壶身/盖从余件图中“锁定拿走”后的剩余邻接表。
+
+    - 该壶身整行移除（它不再参与余件匹配）；
+    - 其他壶身的邻接里剔除该盖（盖也已被占用）。
+
+    输入邻接表不会被修改，返回新建的字典/列表。
+    """
+    return {
+        bid: [other_lid for other_lid in neighbors if other_lid != lid_id]
+        for bid, neighbors in adjacency.items()
+        if bid != body_id
+    }
+
+
 def maximum_matching_pairs(
     bodies: list[Body],
     lids: list[Lid],
@@ -100,9 +134,7 @@ def maximum_matching_pairs(
     adjacency = build_adjacency(
         bodies, lids, excluded_pairs, matched_body_ids, matched_lid_ids
     )
-    size, lid_to_body = maximum_matching(adjacency)
-    pairs = sorted((body_id, lid_id) for lid_id, body_id in lid_to_body.items())
-    return size, pairs
+    return solve_adjacency(adjacency)
 
 
 def can_match_together(
@@ -126,7 +158,11 @@ def can_match_together(
     adjacency = build_adjacency(
         bodies, lids, excluded_pairs, matched_body_ids, matched_lid_ids
     )
-    max_before, _ = maximum_matching(adjacency)
+    max_before, _ = solve_adjacency(adjacency)
+
+    residual_adjacency = lock_pair_adjacency(adjacency, body_id, lid_id)
+    residual_size, residual_pairs = solve_adjacency(residual_adjacency)
+    max_if_done = 1 + residual_size
 
     if (
         body_id in matched_body_ids
@@ -135,25 +171,5 @@ def can_match_together(
         or lid_id not in adjacency.get(body_id, [])
     ):
         # 该对不是余件图上的合法边：锁定后不可能保持原最大套数
-        residual_adjacency = {
-            bid: [lid for lid in neighbors if lid != lid_id]
-            for bid, neighbors in adjacency.items()
-            if bid != body_id
-        }
-        residual_size, residual_lid_to_body = maximum_matching(residual_adjacency)
-        residual_pairs = sorted(
-            (b, lid) for lid, b in residual_lid_to_body.items()
-        )
-        return False, max_before, 1 + residual_size, residual_pairs
-
-    residual_adjacency = {
-        bid: [lid for lid in neighbors if lid != lid_id]
-        for bid, neighbors in adjacency.items()
-        if bid != body_id
-    }
-    residual_size, residual_lid_to_body = maximum_matching(residual_adjacency)
-    max_if_done = 1 + residual_size
-    residual_pairs = sorted(
-        (b, lid) for lid, b in residual_lid_to_body.items()
-    )
+        return False, max_before, max_if_done, residual_pairs
     return max_if_done == max_before, max_before, max_if_done, residual_pairs

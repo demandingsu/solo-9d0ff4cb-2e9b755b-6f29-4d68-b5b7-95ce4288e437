@@ -12,7 +12,7 @@ from typing import Any
 from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.responses import RedirectResponse
 
-from . import service
+from . import service, solver
 from .database import get_conn
 from .schemas import (
     AttemptCreate,
@@ -57,6 +57,22 @@ def root() -> RedirectResponse:
 @app.get("/health", tags=["系统"], summary="健康检查")
 def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get(
+    "/metrics/solver-stats",
+    tags=["系统"],
+    summary="进程内整批求解缓存计数（只读运维观察）",
+    description=(
+        "返回本进程累计的整批求解 full、残量求解 residual、缓存命中/未命中次数，"
+        "以及当前缓存条目数。仅用于核对“查询与试合共用整批求解结果”的优化效果，"
+        "不读取也不改动任何业务数据。"
+    ),
+)
+def solver_stats() -> dict[str, int]:
+    stats = solver.get_counters()
+    stats["cached_batches"] = solver.cache_size()
+    return stats
 
 
 # ---------- 批次 ----------

@@ -13,7 +13,7 @@ import sqlite3
 import threading
 from typing import Any
 
-from . import matching
+from . import matching, solver
 from .database import init_db
 
 # 进程内串行化所有写操作；多 worker 部署时再由 SQLite 写锁兜底
@@ -102,6 +102,8 @@ def add_body(
             raise ConflictError(
                 "PIECE_EXISTS", f"批次内壶身件号 {piece_no!r} 已存在"
             ) from exc
+        # 补录改变可配关系（即使不递增 state_version），旧整批求解结果立即作废
+        solver.invalidate(solver.db_key(conn), batch_id)
         return conn.execute("SELECT * FROM bodies WHERE id = ?", (cur.lastrowid,)).fetchone()
 
 
@@ -120,6 +122,8 @@ def add_lid(
             raise ConflictError(
                 "PIECE_EXISTS", f"批次内盖件号 {piece_no!r} 已存在"
             ) from exc
+        # 补录改变可配关系（即使不递增 state_version），旧整批求解结果立即作废
+        solver.invalidate(solver.db_key(conn), batch_id)
         return conn.execute("SELECT * FROM lids WHERE id = ?", (cur.lastrowid,)).fetchone()
 
 
@@ -140,6 +144,40 @@ def list_lids(conn: sqlite3.Connection, batch_id: int) -> list[sqlite3.Row]:
 
 
 # ---------- 状态快照 ----------
+def _state_counts(conn: sqlite3.Connection, batch_id: int) -> dict[str, int]:
+    """一次性取状态指纹所需的版本与各类件数（单条 SQL）。"""
+    row = conn.execute(
+        """
+        SELECT
+            b.state_version                                       AS state_version,
+            (SELECT COUNT(*) FROM bodies   WHERE batch_id = b.id) AS body_count,
+            (SELECT COUNT(*) FROM lids     WHERE batch_id = b.id) AS lid_count,
+            (SELECT COUNT(*) FROM exclusions WHERE batch_id = b.id) AS exclusion_count,
+            (SELECT COUNT(*) FROM matched_sets WHERE batch_id = b.id) AS matched_count
+        FROM batches b
+        WHERE b.id = ?
+        """,
+        (batch_id,),
+    ).fetchone()
+    return {
+        "state_version": row["state_version"],
+        "body_count": row["body_count"],
+        "lid_count": row["lid_count"],
+        "exclusion_count": row["exclusion_count"],
+        "matched_count": row["matched_count"],
+    }
+
+
+def _signature_from_counts(counts: dict[str, int]) -> tuple[int, ...]:
+    return solver.make_signature(
+        counts["state_version"],
+        counts["body_count"],
+        counts["lid_count"],
+        counts["exclusion_count"],
+        counts["matched_count"],
+    )
+
+
 def _load_snapshot(
     conn: sqlite3.Connection, batch_id: int
 ) -> dict[str, Any]:
@@ -188,33 +226,38 @@ def _pair_out(body: matching.Body, lid: matching.Lid) -> dict[str, Any]:
 
 
 def get_matching_snapshot(conn: sqlite3.Connection, batch_no: str) -> dict[str, Any]:
-    """查询：余件最大套数、一种最优配对、已成套清单与当前状态版本。"""
+    """查询：余件最大套数、一种最优配对、已成套清单与当前状态版本。
+
+    同一进程内同批次同状态的整批求解结果走 :mod:`app.solver` 缓存，
+    连续查询/试配不再重复求解；状态指纹不符（含补录未涨版本）时重新求解。
+    """
     batch = get_batch(conn, batch_no)
-    snap = _load_snapshot(conn, batch["id"])
-    max_sets, pairs = matching.maximum_matching_pairs(
-        snap["bodies"],
-        snap["lids"],
-        snap["excluded_pairs"],
-        snap["matched_body_ids"],
-        snap["matched_lid_ids"],
-    )
+    batch_id = batch["id"]
+    database = solver.db_key(conn)
+    signature = _signature_from_counts(_state_counts(conn, batch_id))
+
+    entry = solver.get_cached(database, batch_id, signature)
+    if entry is None:
+        snap = _load_snapshot(conn, batch_id)
+        entry = solver.solve_and_store(database, batch_id, signature, snap)
+
     return {
         "batch_no": batch["batch_no"],
-        "state_version": batch["state_version"],
-        "total_bodies": len(snap["bodies"]),
-        "total_lids": len(snap["lids"]),
-        "free_bodies": len(snap["bodies"]) - len(snap["matched_body_ids"]),
-        "free_lids": len(snap["lids"]) - len(snap["matched_lid_ids"]),
-        "max_sets": max_sets,
+        "state_version": signature[0],
+        "total_bodies": len(entry.bodies),
+        "total_lids": len(entry.lids),
+        "free_bodies": len(entry.bodies) - len(entry.matched_body_ids),
+        "free_lids": len(entry.lids) - len(entry.matched_lid_ids),
+        "max_sets": entry.max_sets,
         "pairs": [
-            _pair_out(snap["body_by_id"][bid], snap["lid_by_id"][lid])
-            for bid, lid in pairs
+            _pair_out(entry.body_by_id[bid], entry.lid_by_id[lid])
+            for bid, lid in entry.pairs
         ],
         "matched_sets": [
-            _pair_out(snap["body_by_id"][bid], snap["lid_by_id"][lid])
-            for bid, lid in snap["matched_pairs"]
+            _pair_out(entry.body_by_id[bid], entry.lid_by_id[lid])
+            for bid, lid in entry.matched_pairs
         ],
-        "exclusion_count": len(snap["excluded_pairs"]),
+        "exclusion_count": len(entry.excluded_pairs),
     }
 
 
@@ -297,20 +340,27 @@ def register_attempt(
         # 立即拿写锁，随后所有判断都基于事务内这份最新已入账快照
         conn.execute("BEGIN IMMEDIATE")
         try:
-            version_row = conn.execute(
-                "SELECT state_version FROM batches WHERE id = ?", (batch_id,)
-            ).fetchone()
-            observed_version = version_row["state_version"]
+            counts = _state_counts(conn, batch_id)
+            observed_version = counts["state_version"]
             stale = expected_version is not None and expected_version != observed_version
+            database = solver.db_key(conn)
+            signature = _signature_from_counts(counts)
 
-            snap = _load_snapshot(conn, batch_id)
-            body_to_lid = {b: l for b, l in snap["matched_pairs"]}
-            already_set = body_id in snap["matched_body_ids"]
-            lid_used = lid_id in snap["matched_lid_ids"]
-            excluded = (body_id, lid_id) in snap["excluded_pairs"]
+            # 同一进程同批同状态的整批求解结果直接复用；未命中才整批求解一次。
+            # 写操作已被 _write_lock 串行化，这里拿到的条目必然对应当前状态。
+            entry = solver.get_cached(database, batch_id, signature)
+            if entry is None:
+                snap = _load_snapshot(conn, batch_id)
+                entry = solver.solve_and_store(database, batch_id, signature, snap)
+
+            body_to_lid = {b: l for b, l in entry.matched_pairs}
+            already_set = body_id in entry.matched_body_ids
+            lid_used = lid_id in entry.matched_lid_ids
+            excluded = (body_id, lid_id) in entry.excluded_pairs
             fits = matching.caliber_fits(body, lid)
 
             # ---- 拒绝分支：只写审计，不动任何壶身/盖/版本 ----
+            # 拒绝不改变状态，进程缓存的整批求解结果保持有效，无需失效。
             def reject(code: str, detail: str, before: int | None = None,
                        after: int | None = None) -> dict[str, Any]:
                 attempt_id = _insert_attempt(
@@ -326,7 +376,7 @@ def register_attempt(
                 raise ConflictError(code, detail, observed_version, receipt)
 
             if already_set:
-                partner = snap["lid_by_id"][body_to_lid[body_id]]
+                partner = entry.lid_by_id[body_to_lid[body_id]]
                 return reject(
                     "BODY_ALREADY_MATCHED",
                     f"壶身 {body_piece_no!r} 已与盖 {partner.piece_no!r} 成套，不能再试配",
@@ -348,15 +398,8 @@ def register_attempt(
                     f"壶身 {body_piece_no!r} 与盖 {lid_piece_no!r} 此前试不合已被排除，两件仍可各自另配，但此对不再登记",
                 )
 
-            can_do, max_before, max_if_done, _ = matching.can_match_together(
-                snap["bodies"],
-                snap["lids"],
-                snap["excluded_pairs"],
-                snap["matched_body_ids"],
-                snap["matched_lid_ids"],
-                body_id,
-                lid_id,
-            )
+            # 登记前的余件最多套数直接取自缓存的整批求解结果，不再重算
+            max_before = entry.max_sets
 
             if not fit_ok:
                 # 试不合：排除这一对，两件仍可各自另配
@@ -380,13 +423,26 @@ def register_attempt(
                     (batch_id,),
                 )
                 conn.commit()
+                # 排除改变了可配关系（版本 +1），旧整批结果作废，下次查询重新求解
+                solver.invalidate(database, batch_id)
                 row = conn.execute(
                     "SELECT * FROM attempts WHERE id = ?", (attempt_id,)
                 ).fetchone()
                 return _attempt_out(row, batch_no, stale)
 
+            # 试合：复用整批邻接表，只对“锁定该对”后的余件图补一次残量求解。
+            # 当 1 + 残量最大匹配 == 原最多套数时，该对属于某个最优匹配，
+            # 即使它不在配盖查询给出的那一种配对里也照常登记。
+            new_counts = dict(counts)
+            new_counts["state_version"] = observed_version + 1
+            new_counts["matched_count"] = counts["matched_count"] + 1
+            new_entry = solver.derive_after_match(
+                entry, body_id, lid_id, _signature_from_counts(new_counts)
+            )
+            max_if_done = 1 + new_entry.max_sets
+
             # 试合：只有这对加上余件仍能配出原先的最多套数才登记成套
-            if not can_do:
+            if max_if_done != max_before:
                 return reject(
                     "WOULD_REDUCE_MAX_SETS",
                     f"拒绝成套：锁定该对后最多只能配 {max_if_done} 套，"
@@ -403,7 +459,7 @@ def register_attempt(
             attempt_id = _insert_attempt(
                 conn, batch_id, body_piece_no, lid_piece_no, True,
                 "matched", None,
-                f"试合并登记成套；登记前余件最多 {max_before} 套，登记后余件最多 {max_if_done - 1} 套",
+                f"试合并登记成套；登记前余件最多 {max_before} 套，登记后余件最多 {new_entry.max_sets} 套",
                 expected_version, observed_version, max_before, max_if_done,
             )
             conn.execute(
@@ -415,6 +471,9 @@ def register_attempt(
                 (batch_id,),
             )
             conn.commit()
+            # 成套后直接发布“成套后余件”的残量求解结果作为新状态缓存：
+            # 紧接着的查询或下一次试配命中缓存，无须从头求解。
+            solver.store(database, batch_id, new_entry)
             row = conn.execute(
                 "SELECT * FROM attempts WHERE id = ?", (attempt_id,)
             ).fetchone()
